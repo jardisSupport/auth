@@ -6,7 +6,7 @@ namespace JardisSupport\Auth\Tests\Support;
 
 use JardisSupport\Contract\DbConnection\DbConnectionInterface;
 
-/** Test helper: (re)creates the shipped auth_tokens table from resources/sql/<driver>.sql. */
+/** Test helper: (re)creates the shipped auth_tokens and auth_attempts tables from resources/sql/<driver>.sql. */
 final class TokenTable
 {
     public static function recreate(DbConnectionInterface $connection): void
@@ -15,6 +15,7 @@ final class TokenTable
         $ddl = (string) file_get_contents($file);
 
         $connection->pdo()->exec('DROP TABLE IF EXISTS auth_tokens');
+        $connection->pdo()->exec('DROP TABLE IF EXISTS auth_attempts');
         $connection->pdo()->exec($ddl);
     }
 }

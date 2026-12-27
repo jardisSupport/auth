@@ -14,7 +14,7 @@
 
 ## Why This Package?
 
-- **Eight classes to learn** — `SessionManager`, `PasswordHasher`, `PasswordAuthenticator`, `SignedTokenAuthenticator`, `TokenAuthenticator`, `DbTokenStore`, `TokenIssuer`, `TokenRedeemer`. Everything else is data
+- **Nine classes to learn** — `SessionManager`, `PasswordHasher`, `PasswordAuthenticator`, `SignedTokenAuthenticator`, `TokenAuthenticator`, `DbTokenStore`, `TokenIssuer`, `TokenRedeemer`, `AttemptLimiter`. Everything else is data
 - **Opaque tokens** — server-side state, SHA-256 hashed storage, no JWT complexity
 - **Token rotation** — automatic refresh with old-token revocation
 - **No third-party runtime dependencies** — PHP built-ins (`password_hash`, `random_bytes`, `hash`, `hash_equals`) plus the Jardis contract
@@ -209,7 +209,7 @@ $sessionManager = new SessionManager($store, $accessTokenKey);
 
 The store holds refresh tokens and one-time tokens (API keys, verification, password reset); session access tokens are signed and never stored.
 
-**Table DDL** ships with the package (one file per dialect, `auth_tokens`, timestamps in UTC):
+**Table DDL** ships with the package (one file per dialect, `auth_tokens` and `auth_attempts`, timestamps in UTC):
 
 | Dialect | File |
 |---------|------|
@@ -220,6 +220,35 @@ The store holds refresh tokens and one-time tokens (API keys, verification, pass
 Apply the file matching `$connection->getDriverName()` once in your migration/setup (all statements are `IF NOT EXISTS`). For another table name replace `auth_tokens` in the file.
 
 Prefer your own store (Redis, ...)? Implement `TokenStoreInterface` yourself; an `InMemoryTokenStore` for tests lives in `tests/Support/`.
+
+---
+
+## Limit Attempts
+
+`AttemptLimiter` counts attempts per key on the same kind of connection and pauses the key after too many of them (failed logins, requested links).
+
+```php
+use JardisSupport\Auth\AttemptLimiter;
+
+$limiter = new AttemptLimiter($connection);             // table: auth_attempts
+
+$key = 'login:' . mb_strtolower($email);
+$retryAfter = $limiter->attempt($key, max: 5, windowSeconds: 900, pauseSeconds: 900);
+if ($retryAfter > 0) {
+    // paused: answer with the seconds left, do not verify the password
+}
+
+// after the password was verified successfully
+$limiter->clear($key);
+```
+
+- `attempt()` returns `0` (allowed and counted) or the seconds left of the pause. The key is paused when its `max` latest attempts lie within one window; the pause runs from the latest of them. A rejected attempt is not counted and does not extend the pause. `max` of 0 or less switches the limit off.
+- **Call it before the protected work and outside an open transaction** — a rollback also takes back the counted attempt.
+- Parallel attempts never get more than `max` through. This includes correct ones: more than `max` logins of the same key at the same moment are partly rejected until the first of them calls `clear()`; after that a retry passes at once.
+- The key is taken as is and stored as SHA-256 hash: normalise it and prefix it per purpose. Unknown addresses count like known ones.
+- A counted attempt also deletes expired rows, no cron needed.
+
+The table `auth_attempts` is part of the DDL files above; an existing installation applies the file again (`IF NOT EXISTS`).
 
 ---
 
@@ -297,7 +326,7 @@ try {
 
 ## Architecture
 
-The user sees eight orchestrators. Internally, each delegates to invokable handlers:
+The user sees nine orchestrators. Internally, each delegates to invokable handlers:
 
 ```
 SessionManager (Orchestrator)
@@ -334,6 +363,12 @@ AuthServices (bundle, no logic)
 DbTokenStore (Orchestrator)
   ├── Handler/TokenStore/StoreToken · FindToken · RevokeToken · RevokeSubjectTokens · DeleteExpiredTokens
   └── Handler/TokenStore/ExecuteQuery       dbquery builder → prepared statement on the connection
+
+AttemptLimiter (Orchestrator)
+  ├── Handler/AttemptLimiter/HashAttemptKey    key → SHA-256 hash
+  ├── Handler/AttemptLimiter/RegisterAttempt   FindRecentAttempts → CalculateRemainingPause → InsertAttempt → DeleteExpiredAttempts
+  ├── Handler/AttemptLimiter/DeleteAttempts    forget all attempts of a key
+  └── Handler/AttemptLimiter/RetryAfterDeadlock repeats a statement chosen as deadlock victim (wraps ExecuteQuery)
 
 PasswordHasher (Orchestrator)
   ├── Handler/Password/HashPassword         hash via password_hash()
@@ -374,9 +409,12 @@ tests/Integration/
 │   ├── PermissionTest.php                 ← src/Data/Permission.php
 │   ├── TokenTest.php                      ← src/Data/Token.php
 │   └── HashedTokenTest.php                ← src/Data/HashedToken.php
+├── AttemptLimiter{MariaDb,Sqlite}Test.php ← src/AttemptLimiter.php (cases in AttemptLimiterTestCase)
 ├── RightsClaimTest.php                    ← claim `rights` → TenantAuthResult::getRights()
 ├── Handler/Authorization/
 │   └── HasRightTest.php                   ← src/Handler/Authorization/HasRight.php
+├── Handler/AttemptLimiter/
+│   └── RetryAfterDeadlockTest.php         ← src/Handler/AttemptLimiter/RetryAfterDeadlock.php
 ├── Handler/Token/
 │   └── VerifyTokenTest.php                ← src/Handler/Token/VerifyToken.php
 └── Support/
@@ -480,7 +518,7 @@ AUTH_REFRESH_TOKEN_TTL=604800
 - **No OAuth2/OIDC** — no authorization server, no PKCE
 - **No HTTP layer** — no cookies, no middleware, no `session_start()`
 - **No user management** — no user model, no registration flow
-- **No rate limiting** — brute-force protection is infrastructure concern
+- **No rate limiting per IP or request** — `AttemptLimiter` limits attempts per key; everything else is infrastructure concern
 - **No other token persistence than SQL** — `DbTokenStore` covers MySQL/MariaDB, PostgreSQL, SQLite; anything else: implement `TokenStoreInterface`
 - **No event dispatching** — events are returned to the caller, not dispatched internally
 
